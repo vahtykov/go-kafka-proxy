@@ -1,7 +1,7 @@
 # Переменные
 BINARY_NAME=kafka-proxy
 BUILD_DIR=bin
-MAIN_FILE=cmd/api/main.go
+MAIN_FILE=cmd/kafka-consumer/main.go
 
 # Версионирование
 VERSION=$(shell git describe --tags --always --dirty)
@@ -64,6 +64,16 @@ docker-compose-down:
 run:
 	go run ${MAIN_FILE}
 
+# Запуск Kafka Consumer с Management API
+run-consumer:
+	go run cmd/kafka-consumer/main.go
+
+# Сборка Kafka Consumer
+build-consumer:
+	@echo "Building ${BINARY_NAME}-consumer..."
+	@mkdir -p ${BUILD_DIR}
+	CGO_ENABLED=0 go build ${GOFLAGS} ${LDFLAGS} -o ${BUILD_DIR}/${BINARY_NAME}-consumer cmd/kafka-consumer/main.go
+
 # Установка необходимых инструментов и зависимостей
 install:
 	@echo "Installing dependencies and tools..."
@@ -82,15 +92,29 @@ deps:
 
 # Помощь
 help:
-	@echo "Доступные команды:"
-	@echo "  make build          - собрать приложение"
+	@echo "🎯 Kafka Consumer with Management API"
+	@echo ""
+	@echo "📦 Build commands:"
+	@echo "  make build          - собрать приложение (старая версия)"
+	@echo "  make build-consumer - собрать Kafka Consumer с Management API"
 	@echo "  make build-all      - собрать для всех платформ"
 	@echo "  make clean          - очистить бинарные файлы"
+	@echo ""
+	@echo "🚀 Run commands:"
+	@echo "  make run            - запустить старую версию (с БД)"
+	@echo "  make run-consumer   - запустить Kafka Consumer с Management API"
+	@echo ""
+	@echo "🧪 Testing:"
 	@echo "  make test           - запустить тесты"
 	@echo "  make coverage       - проверить покрытие кода"
 	@echo "  make lint           - проверить код линтером"
+	@echo ""
+	@echo "🐳 Docker:"
 	@echo "  make docker         - собрать Docker образ"
 	@echo "  make docker-compose - запустить через Docker Compose"
-	@echo "  make run            - запустить локально"
+	@echo ""
+	@echo "🔧 Utilities:"
 	@echo "  make install        - установить необходимые инструменты и зависимости"
 	@echo "  make deps           - установить только зависимости проекта"
+	@echo ""
+	@echo "💡 Recommended: make run-consumer"

@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"go-kafka-proxy/internal/config"
-	"go-kafka-proxy/internal/models"
 	"io"
 	"net/http"
 	"os"
@@ -19,307 +18,262 @@ import (
 	"time"
 
 	"github.com/IBM/sarama"
-	"github.com/google/uuid"
-	"gorm.io/gorm"
+	"github.com/rs/zerolog"
 )
 
+// RetryConfig конфигурация для retry логики
+type RetryConfig struct {
+	MaxRetries        int
+	InitialDelay      time.Duration
+	MaxDelay          time.Duration
+	BackoffMultiplier float64
+}
+
+// Consumer - основной Kafka consumer с возможностью принудительного retry
 type Consumer struct {
-	consumerGroup sarama.ConsumerGroup
-	db           *gorm.DB
-	topic        string
-	groupID      string
-	serviceURL   string
-	httpClient   *http.Client
-	ready        chan bool
-	processedMessages map[string]struct{} // key = "topic:partition:offset"
-  cacheMutex       sync.RWMutex
-}
-
-type Setting struct {
-    ID        uint   `gorm:"primarykey;column:id;"`
-    Name      string `gorm:"not null;column:name;"`
-    Service   string `gorm:"not null;column:service;"`
-    ValueType string `gorm:"column:value_type;not null;column:value_type;"`
-    Value     string `gorm:"column:value;not null;column:value;"`
-}
-
-/**
-	Цепочка вызовов при работе с консьюмером Kafka (нормальная работа):
-	Start()  // Запуск консьюмера, вызов Consume()
-  └─ Setup()                  // Инициализация (Kafka автоматом вызывает Setup() после вызова Consume())
-     └─ ConsumeClaim()        // Чтение сообщений (после Setup() Kafka вызывает ConsumeClaim())
-        └─ ConsumeClaim()     // Продолжаем читать
-           └─ ConsumeClaim()  // И так далее...
-
-	При перебалансировке:
-	... ConsumeClaim()  // Работаем
-   └─ Cleanup()     // Останавливаемся
-      └─ Setup()    // Реинициализация
-         └─ ConsumeClaim()  // Продолжаем работу
-
-	Общая схема:
-	Время ──────────────────────────────────►
-		1. Start()      ─┐
-		2. Setup()       ├─ Начальный запуск
-		3. ConsumeClaim()┘
-
-		4. ConsumeClaim() ─┐
-		5. ConsumeClaim()  ├─ Нормальная работа
-		6. ConsumeClaim() ─┘
-
-		7. Cleanup()      ─┐
-		8. Setup()         ├─ Перебалансировка
-		9. ConsumeClaim() ─┘
-*/
-
-func configureSSL(config *sarama.Config, certDir string) error {
-    tlsConfig := &tls.Config{
-        InsecureSkipVerify: false,
-        MinVersion:         tls.VersionTLS12,
-        MaxVersion:         tls.VersionTLS13,
-        // Добавляем проверку имени сервера
-        VerifyPeerCertificate: func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-            // Пропускаем дополнительную проверку имени хоста
-            return nil
-        },
-    }
-
-    // Читаем сертификат
-    certPEM, err := os.ReadFile(filepath.Join(certDir, "tls_pem.txt"))
-    if err != nil {
-        return fmt.Errorf("error reading certificate: %v", err)
-    }
-
-    // Читаем ключ
-    keyPEM, err := os.ReadFile(filepath.Join(certDir, "tls.key"))
-    if err != nil {
-        return fmt.Errorf("error reading private key: %v", err)
-    }
-
-    // Читаем корневой сертификат
-    caCertPEM, err := os.ReadFile(filepath.Join(certDir, "tls_root_pem.txt"))
-    if err != nil {
-        return fmt.Errorf("error reading CA certificate: %v", err)
-    }
-
-    // Добавляем корневой сертификат
-    caCertPool := x509.NewCertPool()
-    if !caCertPool.AppendCertsFromPEM(caCertPEM) {
-        return fmt.Errorf("failed to parse CA certificate")
-    }
-    tlsConfig.RootCAs = caCertPool
-
-    // Загружаем сертификат и ключ клиента
-    cert, err := tls.X509KeyPair(certPEM, keyPEM)
-    if err != nil {
-        return fmt.Errorf("error loading certificate and key: %v", err)
-    }
-    tlsConfig.Certificates = []tls.Certificate{cert}
-
-    // Добавляем ServerName если он есть в сертификате
-    if len(cert.Certificate) > 0 {
-        if pc, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
-            if len(pc.DNSNames) > 0 {
-                tlsConfig.ServerName = pc.DNSNames[0]
-            }
-        }
-    }
-
-    config.Net.TLS.Enable = true
-    config.Net.TLS.Config = tlsConfig
-
-    return nil
-}
-
-//---Работа с in-memory кэшем---
-func (c *Consumer) loadProcessedMessagesCache() error {
-    c.cacheMutex.Lock()
-    defer c.cacheMutex.Unlock()
-
-    var messages []models.ProcessedMessage
-		// TODO: Добавить фильтр, чтобы выгружать только часть сообщений
-    if err := c.db.Where("topic = ?", c.topic).Find(&messages).Error; err != nil {
-        return err
-    }
-
-    c.processedMessages = make(map[string]struct{})
-    for _, msg := range messages {
-        key := fmt.Sprintf("%s:%d:%d", msg.Topic, msg.Partition, msg.Offset)
-        c.processedMessages[key] = struct{}{}
-    }
-    return nil
-}
-
-func (c *Consumer) isMessageProcessedFromCache(msg *sarama.ConsumerMessage) bool {
-    c.cacheMutex.RLock()
-    defer c.cacheMutex.RUnlock()
-    
-    key := fmt.Sprintf("%s:%d:%d", msg.Topic, msg.Partition, msg.Offset)
-    _, exists := c.processedMessages[key]
-    return exists
-}
-
-func (c *Consumer) addToProcessedCache(msg *sarama.ConsumerMessage) {
-    c.cacheMutex.Lock()
-    defer c.cacheMutex.Unlock()
-    
-    key := fmt.Sprintf("%s:%d:%d", msg.Topic, msg.Partition, msg.Offset)
-    c.processedMessages[key] = struct{}{}
-}
-
-//---END Работа с in-memory кэшем---
-
-func (c *Consumer) saveOffset(topic string, partition int32, offset int64) error {
-    return c.db.Transaction(func(tx *gorm.DB) error {
-        var kafkaOffset models.KafkaOffset
-
-        result := tx.Where(
-					"topic = ? AND partition = ? AND group_id = ?",
-					topic, partition, c.groupID,
-				).First(&kafkaOffset)
-
-        if result.Error != nil {
-            if result.Error == gorm.ErrRecordNotFound {
-                kafkaOffset = models.KafkaOffset{
-                    Topic:     topic,
-                    Partition: partition,
-                    GroupID:   c.groupID,
-                }
-            } else {
-                return result.Error
-            }
-        }
-
-        kafkaOffset.Offset = offset
-        kafkaOffset.UpdatedAt = time.Now()
-
-        return tx.Save(&kafkaOffset).Error
-    })
-}
-
-func (c *Consumer) isMessageProcessed(msg *sarama.ConsumerMessage) (bool, error) {
-    var count int64
-    err := c.db.Model(&models.ProcessedMessage{}).Where(
-        "topic = ? AND partition = ? AND \"offset\" = ?",
-        msg.Topic, msg.Partition, msg.Offset,
-    ).Count(&count).Error
-    return count > 0, err
-}
-
-func (c *Consumer) markMessageProcessed(msg *sarama.ConsumerMessage) error {
-    return c.db.Transaction(func(tx *gorm.DB) error {
-        // Сохраняем информацию о сообщении
-        processedMsg := models.ProcessedMessage{
-            MessageID:   string(msg.Key),
-            Topic:      msg.Topic,
-            Partition:  msg.Partition,
-            Offset:     msg.Offset,
-            ProcessedAt: time.Now(),
-        }
-        if err := tx.Create(&processedMsg).Error; err != nil {
-            return err
-        }
-
-        // Обновляем офсет
-        return c.saveOffset(msg.Topic, msg.Partition, msg.Offset)
-    })
-}
-
-func GetKafkaConsumerStrategy(db *gorm.DB) (string, error) {
-    var setting Setting
-    result := db.Where(
-			"service = ? AND name = ?", "kafka_proxy", "kafka_consumer_strategy",
-		).First(&setting)
-    
-    if result.Error != nil {
-        if result.Error == gorm.ErrRecordNotFound {
-            return "READ_NEWEST_RECORDS", nil // значение по умолчанию
-        }
-        return "", fmt.Errorf("error fetching kafka consumer strategy: %v", result.Error)
-    }
-    
-    return setting.Value, nil
-}
-
-func NewConsumer(brokers string, topic string, groupID string, db *gorm.DB, serviceURL string, cfg *config.Config) (*Consumer, error) {
-	config := sarama.NewConfig()
+	consumerGroup    sarama.ConsumerGroup
+	topic           string
+	groupID         string
+	serviceURL      string
+	httpClient      *http.Client
+	ready           chan bool
+	retryConfig     RetryConfig
+	logger          zerolog.Logger
 	
+	// Для управления consumer'ом
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
+	
+	// Для принудительного rebalance
+	forceRebalance   chan struct{}
+	rebalanceTimeout time.Duration
+	lastEnvValue     string // Последнее значение ENV переменной
+	
+	// Статистика
+	stats struct {
+		mu                sync.RWMutex
+		processedCount    int64
+		errorCount        int64
+		lastError         string
+		lastErrorTime     time.Time
+	}
+}
+
+// Stats статистика работы consumer'а
+type Stats struct {
+	ProcessedCount int64     `json:"processed_count"`
+	ErrorCount     int64     `json:"error_count"`
+	LastError      string    `json:"last_error,omitempty"`
+	LastErrorTime  time.Time `json:"last_error_time,omitempty"`
+	Status         string    `json:"status"`
+	Topic          string    `json:"topic"`
+	GroupID        string    `json:"group_id"`
+}
+
+// NewConsumer создает новый Kafka consumer с возможностью принудительного retry
+func NewConsumer(brokers string, topic string, groupID string, serviceURL string, cfg *config.Config, logger zerolog.Logger) (*Consumer, error) {
+	config := sarama.NewConfig()
+
+	// SSL конфигурация
 	if cfg.KafkaSSL == "Y" {
 		if err := configureSSL(config, cfg.KafkaCertDir); err != nil {
-			return nil, fmt.Errorf("failed to configure SSL: %v", err)
+			return nil, fmt.Errorf("failed to configure SSL: %w", err)
 		}
+		logger.Info().Msg("SSL configuration enabled for Kafka connection")
 	}
 
-	// Получаем стратегию из базы данных
-	strategy, err := GetKafkaConsumerStrategy(db)
-	if err != nil {
-		return nil, fmt.Errorf("error getting kafka consumer strategy: %v", err)
-	}
-	
 	// Настройки группы
 	config.Consumer.Group.Rebalance.Strategy = sarama.BalanceStrategyRoundRobin
-	
-	// Устанавливаем стратегию чтения на основе значения из БД
-	switch strategy {
-	case "READ_FROM_BEGINNING":
-		config.Consumer.Offsets.Initial = sarama.OffsetOldest
-	case "READ_NEWEST_RECORDS":
-		fmt.Println("Kafka consumer strategy: READ_NEWEST_RECORDS")
-		config.Consumer.Offsets.Initial = sarama.OffsetNewest
-	default:
-		return nil, fmt.Errorf("unknown kafka consumer strategy: %s", strategy)
-	}
-	
+	config.Consumer.Offsets.Initial = sarama.OffsetOldest
 	config.Consumer.Offsets.AutoCommit.Enable = false
-	config.Consumer.MaxProcessingTime = 5 * time.Second
-	config.Consumer.Group.Session.Timeout = 20 * time.Second
+
+	// Настройки производительности
+	config.Consumer.MaxProcessingTime = 30 * time.Second
+	config.Consumer.Group.Session.Timeout = 30 * time.Second
 	config.Consumer.MaxWaitTime = 5 * time.Second
-	config.Consumer.Fetch.Max = 100 // max.poll.records - Читаем по 100 сообщений за раз
+	config.Consumer.Fetch.Max = 10
+	config.Consumer.Return.Errors = true
 
 	group, err := sarama.NewConsumerGroup(strings.Split(brokers, ","), groupID, config)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to create consumer group: %w", err)
 	}
+
+	ctx, cancel := context.WithCancel(context.Background())
 
 	return &Consumer{
 		consumerGroup: group,
-		db:           db,
-		topic:        topic,
-		serviceURL:   serviceURL,
-		httpClient:   &http.Client{
-			Timeout: 5 * time.Second,
+		topic:         topic,
+		groupID:       groupID,
+		serviceURL:    serviceURL,
+		httpClient: &http.Client{
+			Timeout: 30 * time.Second,
 		},
-		ready:        make(chan bool),
-		groupID:      groupID,
+		ready:  make(chan bool),
+		logger: logger,
+		retryConfig: RetryConfig{
+			MaxRetries:        3,
+			InitialDelay:      1 * time.Second,
+			MaxDelay:          30 * time.Second,
+			BackoffMultiplier: 2.0,
+		},
+		ctx:              ctx,
+		cancel:           cancel,
+		forceRebalance:   make(chan struct{}, 1),
+		rebalanceTimeout: 10 * time.Second,
+		lastEnvValue:     os.Getenv("KAFKA_FORCE_RETRY"), // Инициализируем текущим значением
 	}, nil
 }
 
-// Вызывается при старте потребителя (Реализация интерфейса sarama.ConsumerGroupHandler)
-func (c *Consumer) Setup(_ sarama.ConsumerGroupSession) error {
-	// Загружаем кэш
-	if err := c.loadProcessedMessagesCache(); err != nil {
-		fmt.Errorf("Ошибка загрузки кэша: %v\n", err)
+// configureSSL настраивает SSL для подключения к Kafka
+func configureSSL(config *sarama.Config, certDir string) error {
+	tlsConfig := &tls.Config{
+		InsecureSkipVerify: false,
+		MinVersion:         tls.VersionTLS12,
+		MaxVersion:         tls.VersionTLS13,
+		VerifyPeerCertificate: func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+			return nil
+		},
 	}
 
-	close(c.ready) // Закрываем канал, что разблокирует все ожидающие горутины
+	// Читаем сертификат
+	certPEM, err := os.ReadFile(filepath.Join(certDir, "tls_pem.txt"))
+	if err != nil {
+		return fmt.Errorf("error reading certificate: %w", err)
+	}
+
+	// Читаем ключ
+	keyPEM, err := os.ReadFile(filepath.Join(certDir, "tls.key"))
+	if err != nil {
+		return fmt.Errorf("error reading private key: %w", err)
+	}
+
+	// Читаем корневой сертификат
+	caCertPEM, err := os.ReadFile(filepath.Join(certDir, "tls_root_pem.txt"))
+	if err != nil {
+		return fmt.Errorf("error reading CA certificate: %w", err)
+	}
+
+	// Добавляем корневой сертификат
+	caCertPool := x509.NewCertPool()
+	if !caCertPool.AppendCertsFromPEM(caCertPEM) {
+		return fmt.Errorf("failed to parse CA certificate")
+	}
+	tlsConfig.RootCAs = caCertPool
+
+	// Загружаем сертификат и ключ клиента
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return fmt.Errorf("error loading certificate and key: %w", err)
+	}
+	tlsConfig.Certificates = []tls.Certificate{cert}
+
+	// Добавляем ServerName если он есть в сертификате
+	if len(cert.Certificate) > 0 {
+		if pc, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
+			if len(pc.DNSNames) > 0 {
+				tlsConfig.ServerName = pc.DNSNames[0]
+			}
+		}
+	}
+
+	config.Net.TLS.Enable = true
+	config.Net.TLS.Config = tlsConfig
+
 	return nil
 }
 
-func (c *Consumer) Close() error {
-    return c.consumerGroup.Close()
+// triggerRebalance принудительно вызывает rebalance для повторного чтения непрочитанных сообщений
+func (c *Consumer) triggerRebalance() error {
+	select {
+	case c.forceRebalance <- struct{}{}:
+		c.logger.Info().Msg("Rebalance triggered from ENV - will retry unprocessed messages")
+		return nil
+	default:
+		return fmt.Errorf("rebalance already in progress")
+	}
 }
 
-// Вызывается при остановке потребителя
-func (c *Consumer) Cleanup(_ sarama.ConsumerGroupSession) error {
-	c.ready = make(chan bool) // Готовим новый канал для обработки следующего сообщения
-	return nil
+// checkEnvTrigger проверяет изменение ENV переменной KAFKA_FORCE_RETRY
+func (c *Consumer) checkEnvTrigger() {
+	currentValue := os.Getenv("KAFKA_FORCE_RETRY")
+	
+	// Если значение изменилось и не пустое
+	if currentValue != c.lastEnvValue && currentValue != "" {
+		c.logger.Info().
+			Str("old_value", c.lastEnvValue).
+			Str("new_value", currentValue).
+			Msg("ENV trigger detected - forcing rebalance")
+		
+		// Обновляем сохраненное значение
+		c.lastEnvValue = currentValue
+		
+		// Пытаемся вызвать rebalance
+		if err := c.triggerRebalance(); err != nil {
+			c.logger.Warn().Err(err).Msg("Failed to trigger rebalance from ENV")
+		}
+	}
 }
 
-func (c *Consumer) sendToLoader(ctx context.Context, messageData []byte) error {
-	// Декодируем JSON только для получения полей suitCode и eventType
+// startEnvMonitor запускает мониторинг ENV переменной
+func (c *Consumer) startEnvMonitor() {
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		
+		ticker := time.NewTicker(1 * time.Minute) // Проверяем каждую минуту
+		defer ticker.Stop()
+		
+		c.logger.Info().Msg("Started ENV monitor for KAFKA_FORCE_RETRY (checking every minute)")
+		
+		for {
+			select {
+			case <-ticker.C:
+				c.checkEnvTrigger()
+			case <-c.ctx.Done():
+				c.logger.Info().Msg("ENV monitor stopped")
+				return
+			}
+		}
+	}()
+}
+
+// GetStats возвращает статистику работы consumer'а
+func (c *Consumer) GetStats() Stats {
+	c.stats.mu.RLock()
+	defer c.stats.mu.RUnlock()
+	
+	status := "running"
+	select {
+	case <-c.ctx.Done():
+		status = "stopped"
+	default:
+		select {
+		case <-c.ready:
+			status = "ready"
+		default:
+			status = "starting"
+		}
+	}
+
+	return Stats{
+		ProcessedCount: c.stats.processedCount,
+		ErrorCount:     c.stats.errorCount,
+		LastError:      c.stats.lastError,
+		LastErrorTime:  c.stats.lastErrorTime,
+		Status:         status,
+		Topic:          c.topic,
+		GroupID:        c.groupID,
+	}
+}
+
+// sendToAPI отправляет сообщение в REST API с retry логикой
+func (c *Consumer) sendToAPI(ctx context.Context, messageData []byte) error {
+	// Декодируем JSON для получения полей suitCode и eventType
 	var message map[string]interface{}
 	if err := json.Unmarshal(messageData, &message); err != nil {
-		return fmt.Errorf("ошибка декодирования JSON: %v", err)
+		return fmt.Errorf("ошибка декодирования JSON: %w", err)
 	}
 
 	// Получаем и приводим к нижнему регистру необходимые поля
@@ -331,192 +285,291 @@ func (c *Consumer) sendToLoader(ctx context.Context, messageData []byte) error {
 		path   string
 	)
 
+	// Определяем маршрут
 	switch {
-		case suitCode == "release" && eventType == "create":
-			method = http.MethodPut
-			path = "/release/save"
-		case suitCode == "release" && eventType == "update":
-			method = http.MethodPatch
-			path = "/release/update"
-		case suitCode == "plan" && eventType == "create":
-			method = http.MethodPut
-			path = "/plan/save"
-		case suitCode == "plan" && eventType == "update":
-			method = http.MethodPatch
-			path = "/plan/update"
-		default:
-			return fmt.Errorf("неподдерживаемая комбинация suitCode=%s и eventType=%s", suitCode, eventType)
+	case suitCode == "release" && eventType == "create":
+		method = http.MethodPut
+		path = "/release/save"
+	case suitCode == "release" && eventType == "update":
+		method = http.MethodPatch
+		path = "/release/update"
+	case suitCode == "plan" && eventType == "create":
+		method = http.MethodPut
+		path = "/plan/save"
+	case suitCode == "plan" && eventType == "update":
+		method = http.MethodPatch
+		path = "/plan/update"
+	default:
+		return fmt.Errorf("неподдерживаемая комбинация suitCode=%s и eventType=%s", suitCode, eventType)
 	}
 
-	// Формируем URL
 	url := fmt.Sprintf("%s%s", c.serviceURL, path)
 
-	// Создаем запрос, используя исходные данные без преобразования
-	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewBuffer(messageData))
-	if err != nil {
-		return fmt.Errorf("ошибка создания запроса: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
+	// Отправляем с retry логикой
+	return c.sendWithRetry(ctx, method, url, messageData, suitCode, eventType)
+}
 
-	// Отправляем запрос
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("ошибка отправки запроса: %v", err)
-	}
-	defer resp.Body.Close()
+// sendWithRetry отправляет HTTP запрос с retry логикой
+func (c *Consumer) sendWithRetry(ctx context.Context, method, url string, data []byte, suitCode, eventType string) error {
+	var lastErr error
+	delay := c.retryConfig.InitialDelay
 
-	// Проверяем статус ответа
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("неожиданный код ответа: %d, тело: %s", resp.StatusCode, string(body))
+	logger := c.logger.With().
+		Str("method", method).
+		Str("url", url).
+		Str("suit_code", suitCode).
+		Str("event_type", eventType).
+		Logger()
+
+	for attempt := 0; attempt <= c.retryConfig.MaxRetries; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+				delay = time.Duration(float64(delay) * c.retryConfig.BackoffMultiplier)
+				if delay > c.retryConfig.MaxDelay {
+					delay = c.retryConfig.MaxDelay
+				}
+			}
+		}
+
+		// Создаем запрос
+		req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewBuffer(data))
+		if err != nil {
+			return fmt.Errorf("ошибка создания запроса: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+
+		// Отправляем запрос
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("ошибка отправки запроса (попытка %d): %w", attempt+1, err)
+			logger.Warn().
+				Err(err).
+				Int("attempt", attempt+1).
+				Msg("HTTP request failed")
+			continue
+		}
+
+		// Читаем тело ответа
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		// Проверяем статус ответа
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			logger.Info().
+				Int("status_code", resp.StatusCode).
+				Int("attempt", attempt+1).
+				Msg("Message sent successfully")
+			return nil
+		}
+
+		// Определяем, стоит ли повторять попытку
+		shouldRetry := c.shouldRetry(resp.StatusCode)
+		lastErr = fmt.Errorf("неожиданный код ответа: %d, тело: %s (попытка %d)",
+			resp.StatusCode, string(body), attempt+1)
+
+		if !shouldRetry {
+			logger.Error().
+				Int("status_code", resp.StatusCode).
+				Str("response_body", string(body)).
+				Msg("Non-retryable error, giving up")
+			return lastErr
+		}
+
+		if readErr != nil {
+			logger.Warn().Err(readErr).Msg("Error reading response body")
+		}
+
+		logger.Warn().
+			Int("status_code", resp.StatusCode).
+			Int("attempt", attempt+1).
+			Str("response_body", string(body)).
+			Msg("Retryable error, will retry")
 	}
 
+	logger.Error().
+		Err(lastErr).
+		Int("max_retries", c.retryConfig.MaxRetries).
+		Msg("All retry attempts exhausted")
+	return fmt.Errorf("все попытки исчерпаны: %w", lastErr)
+}
+
+// shouldRetry определяет, стоит ли повторять запрос для данного HTTP кода
+func (c *Consumer) shouldRetry(statusCode int) bool {
+	switch statusCode {
+	case 400, 401, 403, 404, 422: // Client errors - не повторяем
+		return false
+	case 500, 502, 503, 504: // Server errors - повторяем
+		return true
+	default:
+		return statusCode >= 500
+	}
+}
+
+// updateStats обновляет статистику
+func (c *Consumer) updateStats(isError bool, errorMsg string) {
+	c.stats.mu.Lock()
+	defer c.stats.mu.Unlock()
+	
+	if isError {
+		c.stats.errorCount++
+		c.stats.lastError = errorMsg
+		c.stats.lastErrorTime = time.Now()
+	} else {
+		c.stats.processedCount++
+	}
+}
+
+// Реализация интерфейса sarama.ConsumerGroupHandler
+func (c *Consumer) Setup(sarama.ConsumerGroupSession) error {
+	c.logger.Info().Msg("Consumer setup completed")
+	close(c.ready)
 	return nil
 }
 
-func (c *Consumer) logToDatabase(messageData []byte, msg string, op ...string) error {
-    var kafkaMessage map[string]interface{}
-    if err := json.Unmarshal(messageData, &kafkaMessage); err != nil {
-        return fmt.Errorf("ошибка декодирования JSON: %v", err)
-    }
-
-		var operation string
-    if len(op) > 0 {
-        operation = op[0]
-    }
-
-    // Извлекаем необходимые поля
-    var messageID uuid.UUID
-    if id, ok := kafkaMessage["id"].(string); ok {
-        parsedUUID, err := uuid.Parse(id)
-        if err != nil {
-            return fmt.Errorf("ошибка парсинга UUID: %v", err)
-        }
-        messageID = parsedUUID
-    }
-    eventType, _ := kafkaMessage["eventType"].(string)
-    suitCode, _ := kafkaMessage["suitCode"].(string)
-
-    // Извлекаем payload.code
-    payload, ok := kafkaMessage["payload"].(map[string]interface{})
-    var code string
-    if ok {
-        code, _ = payload["code"].(string)
-    }
-
-    log := models.TrackLoadLog{
-        UUID:      messageID,
-        Operation: func() string {
-            if operation != "" {
-                return operation
-            }
-            return eventType
-        }(),
-        Type:      suitCode,
-        Payload:   messageData,
-        Key:       code,
-        Msg:       msg,
-    }
-
-    if err := c.db.Create(&log).Error; err != nil {
-        return fmt.Errorf("ошибка сохранения лога: %v", err)
-    }
-
-    return nil
+func (c *Consumer) Cleanup(sarama.ConsumerGroupSession) error {
+	c.logger.Info().Msg("Consumer cleanup")
+	c.ready = make(chan bool)
+	return nil
 }
 
-// Вызывается для обработки сообщений
 func (c *Consumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
-	fmt.Printf("Starting to consume messages from partition %d\n", claim.Partition())
+	c.logger.Info().
+		Int32("partition", claim.Partition()).
+		Msg("Starting to consume messages from partition")
 
-	// Используем select для обработки сообщений и контекста
 	for {
 		select {
 		case msg, ok := <-claim.Messages():
-			fmt.Printf("Received message from partition %d\n", msg.Partition)
-
 			if !ok {
-				return nil // канал закрыт
+				c.logger.Info().
+					Int32("partition", claim.Partition()).
+					Msg("Message channel closed")
+				return nil
 			}
-			
-			processed, err := c.isMessageProcessed(msg)
-			if err != nil {
-				fmt.Printf("Ошибка проверки обработки сообщения: %v\n", err)
-				// Логируем ошибку
-        if err := c.logToDatabase(msg.Value, fmt.Sprintf("Ошибка проверки обработки сообщения: %v", err), "ERROR"); err != nil {
-          fmt.Printf("Ошибка логирования: %v\n", err)
-        }
+
+			c.logger.Debug().
+				Int32("partition", msg.Partition).
+				Int64("offset", msg.Offset).
+				Msg("Received message")
+
+			// Отправляем сообщение в API с retry логикой
+			if err := c.sendToAPI(session.Context(), msg.Value); err != nil {
+				c.logger.Error().
+					Err(err).
+					Int32("partition", msg.Partition).
+					Int64("offset", msg.Offset).
+					Msg("Failed to process message")
+				
+				c.updateStats(true, err.Error())
+				
+				// НЕ делаем MarkMessage при ошибке
+				// Offset НЕ будет сохранен, сообщение останется необработанным
 				continue
 			}
 
-			if processed {
-				fmt.Printf("Сообщение уже обработано: %d/%d\n", msg.Partition, msg.Offset)
-				// Логируем пропуск
-        if err := c.logToDatabase(msg.Value, "Сообщение уже было обработано", "SKIPPED"); err != nil {
-          fmt.Printf("Ошибка логирования: %v\n", err)
-        }
-				session.MarkMessage(msg, "")
-				continue
-			}
-			
-			// Отправляем сырые данные в loader
-			if err := c.sendToLoader(session.Context(), msg.Value); err != nil {
-				fmt.Printf("Ошибка отправки в loader: %v\n", err)
-				// Логируем ошибку
-        if logErr := c.logToDatabase(msg.Value, fmt.Sprintf("Ошибка отправки в loader: %v", err), "ERROR"); logErr != nil {
-          fmt.Printf("Ошибка логирования: %v\n", logErr)
-        }
-				continue
-			}
-
-			// Сохраняем информацию об обработке в транзакции
-			if err := c.markMessageProcessed(msg); err != nil {
-				fmt.Printf("Ошибка сохранения состояния: %v\n", err)
-				// Логируем ошибку
-        if logErr := c.logToDatabase(msg.Value, fmt.Sprintf("Ошибка сохранения состояния: %v", err), "ERROR"); logErr != nil {
-          fmt.Printf("Ошибка логирования: %v\n", logErr)
-        }
-				continue
-			}
-
-			// Логируем успешную обработку
-      if err := c.logToDatabase(msg.Value, ""); err != nil {
-        fmt.Printf("Ошибка логирования: %v\n", err)
-      }
-			
-			fmt.Printf("Сообщение успешно обработано: %d/%d\n", msg.Partition, msg.Offset)
+			// Помечаем сообщение как обработанное только при успехе
 			session.MarkMessage(msg, "")
 			session.Commit()
+			
+			c.updateStats(false, "")
+			
+			c.logger.Debug().
+				Int32("partition", msg.Partition).
+				Int64("offset", msg.Offset).
+				Msg("Message processed and committed successfully")
 
 		case <-session.Context().Done():
-			return nil // Контекст отменен (например, при ребалансировке)
+			c.logger.Info().
+				Int32("partition", claim.Partition()).
+				Msg("Session context cancelled")
+			return nil
+			
+		case <-c.ctx.Done():
+			c.logger.Info().
+				Int32("partition", claim.Partition()).
+				Msg("Consumer context cancelled")
+			return nil
+			
+		case <-c.forceRebalance:
+			c.logger.Info().
+				Int32("partition", claim.Partition()).
+				Msg("Force rebalance triggered, stopping current claim")
+			return nil
 		}
 	}
 }
 
 func (c *Consumer) Start() error {
-	// Создаем контекст без defer cancel(), так как нам нужно, 
-	// чтобы контекст жил все время работы консьюмера
-	ctx := context.Background()
-	topics := []string{c.topic}
+	c.logger.Info().
+		Str("topic", c.topic).
+		Str("group_id", c.groupID).
+		Msg("Starting Kafka Consumer")
 
+	// Запускаем мониторинг ENV переменной
+	c.startEnvMonitor()
+
+	// Основной цикл consumer'а
+	c.wg.Add(1)
 	go func() {
+		defer c.wg.Done()
+
 		for {
-			if err := c.consumerGroup.Consume(ctx, topics, c); err != nil {
-				if errors.Is(err, sarama.ErrClosedConsumerGroup) {
-					return
-				}
-				fmt.Printf("Error from consumer: %v\n", err)
-			}
-			
-			if ctx.Err() != nil {
+			select {
+			case <-c.ctx.Done():
 				return
+			default:
+				if err := c.consumerGroup.Consume(c.ctx, []string{c.topic}, c); err != nil {
+					if errors.Is(err, sarama.ErrClosedConsumerGroup) {
+						return
+					}
+					c.logger.Error().Err(err).Msg("Error from consumer")
+					time.Sleep(5 * time.Second)
+				}
 			}
-			c.ready = make(chan bool)
 		}
 	}()
 
+	// Обработка ошибок consumer group
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		for {
+			select {
+			case err, ok := <-c.consumerGroup.Errors():
+				if !ok {
+					return
+				}
+				c.logger.Error().Err(err).Msg("Consumer group error")
+				c.updateStats(true, err.Error())
+			case <-c.ctx.Done():
+				return
+			}
+		}
+	}()
+
+	// Ждем готовности consumer'а
 	<-c.ready
-	fmt.Println("Kafka Consumer started")
+	c.logger.Info().Msg("Kafka Consumer started successfully")
+	return nil
+}
+
+func (c *Consumer) Stop() error {
+	c.logger.Info().Msg("Stopping Kafka Consumer")
+
+	// Отменяем контекст
+	c.cancel()
+
+	// Закрываем consumer group
+	if err := c.consumerGroup.Close(); err != nil {
+		c.logger.Error().Err(err).Msg("Error closing consumer group")
+	}
+
+	// Ждем завершения всех горутин
+	c.wg.Wait()
+
+	c.logger.Info().Msg("Kafka Consumer stopped successfully")
 	return nil
 }

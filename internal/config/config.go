@@ -18,6 +18,7 @@ type Config struct {
     KafkaTopic   string
     Port         string
     ServiceLoaderURL   string
+    ServiceURL   string // Алиас для ServiceLoaderURL для совместимости
     KafkaGroupID string
     KafkaCertDir string
 }
@@ -41,6 +42,9 @@ func LoadConfig() (*Config, error) {
         ServiceLoaderURL:   os.Getenv("SERVICE_LOADER_URL"),
         KafkaGroupID: os.Getenv("KAFKA_GROUP_ID"),
     }
+    
+    // Устанавливаем ServiceURL как алиас
+    cfg.ServiceURL = cfg.ServiceLoaderURL
 
     if cfg.KafkaSSL == "Y" {
         if cfg.AppMode == "local" {
@@ -51,4 +55,9 @@ func LoadConfig() (*Config, error) {
     }
 
     return cfg, nil
+}
+
+// Load - алиас для LoadConfig для обратной совместимости
+func Load() (*Config, error) {
+    return LoadConfig()
 }
