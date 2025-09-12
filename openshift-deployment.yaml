@@ -1,0 +1,167 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka-consumer-service
+  namespace: your-namespace
+  labels:
+    app: kafka-consumer-service
+spec:
+  replicas: 1  # В каждом кластере по одной реплике
+  selector:
+    matchLabels:
+      app: kafka-consumer-service
+  template:
+    metadata:
+      labels:
+        app: kafka-consumer-service
+    spec:
+      serviceAccountName: kafka-consumer-service
+      containers:
+      - name: kafka-consumer
+        image: your-registry/kafka-consumer-service:latest
+        ports:
+        - containerPort: 8080
+          name: health
+        env:
+        - name: KAFKA_BROKERS
+          value: "kafka-broker1:9092,kafka-broker2:9092,kafka-broker3:9092"
+        - name: KAFKA_GROUP_ID
+          value: "my-service-consumer-group"  # ВАЖНО: одинаковый в обоих кластерах
+        - name: KAFKA_TOPIC
+          value: "my-topic"
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: LEADER_ELECTION_LOCK
+          value: "kafka-consumer-leader"
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "100m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /live
+            port: health
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: health
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        startupProbe:
+          httpGet:
+            path: /health
+            port: health
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          failureThreshold: 30
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kafka-consumer-service
+  namespace: your-namespace
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kafka-consumer-leader-election
+  namespace: your-namespace
+rules:
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kafka-consumer-leader-election
+  namespace: your-namespace
+subjects:
+- kind: ServiceAccount
+  name: kafka-consumer-service
+  namespace: your-namespace
+roleRef:
+  kind: Role
+  name: kafka-consumer-leader-election
+  apiGroup: rbac.authorization.k8s.io
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-consumer-service
+  namespace: your-namespace
+  labels:
+    app: kafka-consumer-service
+spec:
+  selector:
+    app: kafka-consumer-service
+  ports:
+  - name: health
+    port: 8080
+    targetPort: health
+  type: ClusterIP
+
+---
+# ConfigMap для настроек приложения
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-consumer-config
+  namespace: your-namespace
+data:
+  kafka.properties: |
+    # Kafka Consumer Configuration
+    bootstrap.servers=kafka-broker1:9092,kafka-broker2:9092,kafka-broker3:9092
+    group.id=my-service-consumer-group
+    enable.auto.commit=true
+    auto.commit.interval.ms=1000
+    session.timeout.ms=30000
+    key.deserializer=org.apache.kafka.common.serialization.StringDeserializer
+    value.deserializer=org.apache.kafka.common.serialization.StringDeserializer
+    auto.offset.reset=latest
+    max.poll.records=500
+    max.poll.interval.ms=300000
+    heartbeat.interval.ms=3000
+
+---
+# Horizontal Pod Autoscaler (опционально)
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: kafka-consumer-service-hpa
+  namespace: your-namespace
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: kafka-consumer-service
+  minReplicas: 1
+  maxReplicas: 3  # Kafka будет автоматически балансировать партиции
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80

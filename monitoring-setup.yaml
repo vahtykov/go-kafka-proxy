@@ -1,0 +1,100 @@
+# ServiceMonitor для Prometheus (если используется)
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: kafka-consumer-service
+  namespace: your-namespace
+  labels:
+    app: kafka-consumer-service
+spec:
+  selector:
+    matchLabels:
+      app: kafka-consumer-service
+  endpoints:
+  - port: health
+    path: /metrics
+    interval: 30s
+
+---
+# PrometheusRule для алертов
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: kafka-consumer-alerts
+  namespace: your-namespace
+  labels:
+    app: kafka-consumer-service
+spec:
+  groups:
+  - name: kafka-consumer.rules
+    rules:
+    - alert: KafkaConsumerDown
+      expr: up{job="kafka-consumer-service"} == 0
+      for: 1m
+      labels:
+        severity: critical
+      annotations:
+        summary: "Kafka Consumer is down"
+        description: "Kafka Consumer service has been down for more than 1 minute."
+    
+    - alert: KafkaConsumerHighLag
+      expr: kafka_consumer_lag_sum > 1000
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "High Kafka Consumer Lag"
+        description: "Consumer lag is {{ $value }} messages, which is above the threshold."
+    
+    - alert: KafkaConsumerNoLeader
+      expr: kafka_consumer_leader_election_status == 0
+      for: 2m
+      labels:
+        severity: warning
+      annotations:
+        summary: "No Kafka Consumer Leader"
+        description: "No active leader found for Kafka consumer group."
+
+---
+# NetworkPolicy для ограничения трафика (опционально)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kafka-consumer-netpol
+  namespace: your-namespace
+spec:
+  podSelector:
+    matchLabels:
+      app: kafka-consumer-service
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: monitoring  # Разрешаем Prometheus
+    ports:
+    - protocol: TCP
+      port: 8080
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: kafka  # Разрешаем доступ к Kafka
+    ports:
+    - protocol: TCP
+      port: 9092
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: your-rest-service-namespace
+    ports:
+    - protocol: TCP
+      port: 80
+    - protocol: TCP
+      port: 443
+  - to: []  # DNS
+    ports:
+    - protocol: UDP
+      port: 53
